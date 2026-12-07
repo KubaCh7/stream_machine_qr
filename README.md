@@ -33,6 +33,24 @@ xattr -dr com.apple.quarantine . 2>/dev/null
 
 Potem zeskanuj kod QR aparatem telefonu (telefon w tej samej sieci Wi‑Fi) i stuknij **Otwórz w aplikacji Deck QR**. Te same komendy później aktualizują deck do najnowszej wersji. Potrzebne: `adb` (`brew install android-platform-tools`) i włączone debugowanie USB na telefonie.
 
+### Apki Deck QR nie ma na telefonie
+
+Najczęściej nie przeszedł `adb install` (na Redmi z MIUI instalacja przez kabel jest domyślnie zablokowana). Sprawdź w Terminalu:
+
+```
+adb devices
+adb install -r ~/Downloads/DeckQR.apk
+adb shell pm list packages | grep deckqr
+```
+
+| Co wypisało | Co zrobić |
+| --- | --- |
+| `INSTALL_FAILED_USER_RESTRICTED` | Na telefonie: **Ustawienia → Ustawienia dodatkowe → Opcje programisty → Instaluj przez USB** (MIUI może wymagać konta Mi i karty SIM). Potem jeszcze raz `adb install` i zatwierdź na telefonie. |
+| pusta lista pod `adb devices` albo `unauthorized` | Odłącz i podłącz kabel, na telefonie stuknij **Zezwól** na debugowanie USB. |
+| `Success` i `package:pl.streamdeck.deckqr` | Apka jest zainstalowana: szukaj **Deck QR** w szufladzie aplikacji (przesuń w górę na ekranie głównym). |
+
+Gdy instalacji nic nie odblokuje (np. FRP), Deck QR działa tak samo w przeglądarce: po zeskanowaniu kodu stuknij **Zostań w przeglądarce**, potem menu ⋮ → **Dodaj do ekranu głównego**.
+
 ## Dwie aplikacje
 
 | Aplikacja | Co robi |
