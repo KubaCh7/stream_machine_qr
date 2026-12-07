@@ -1,6 +1,8 @@
 package pl.streamdeck.deckqr;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
@@ -10,6 +12,10 @@ import android.os.Handler;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.JsPromptResult;
+import android.webkit.JsResult;
+import android.webkit.WebChromeClient;
+import android.widget.EditText;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -69,6 +75,54 @@ public class MainActivity extends Activity {
             @SuppressWarnings("deprecation")
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 return obsluzLink(Uri.parse(url));
+            }
+        });
+
+        // Okienka ze strony (confirm/alert/prompt), np. "Usunac przycisk?" w ustawieniach.
+        // Bez tego WebView od razu odpowiada "nie" i przycisk Usun nic nie robi.
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onJsAlert(WebView view, String url, String message, final JsResult result) {
+                new AlertDialog.Builder(MainActivity.this).setMessage(message)
+                    .setPositiveButton("OK", new DialogInterface.OnClickListener() {
+                        @Override public void onClick(DialogInterface d, int w) { result.confirm(); }
+                    })
+                    .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                        @Override public void onCancel(DialogInterface d) { result.confirm(); }
+                    }).show();
+                return true;
+            }
+
+            @Override
+            public boolean onJsConfirm(WebView view, String url, String message, final JsResult result) {
+                new AlertDialog.Builder(MainActivity.this).setMessage(message)
+                    .setPositiveButton("Tak", new DialogInterface.OnClickListener() {
+                        @Override public void onClick(DialogInterface d, int w) { result.confirm(); }
+                    })
+                    .setNegativeButton("Anuluj", new DialogInterface.OnClickListener() {
+                        @Override public void onClick(DialogInterface d, int w) { result.cancel(); }
+                    })
+                    .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                        @Override public void onCancel(DialogInterface d) { result.cancel(); }
+                    }).show();
+                return true;
+            }
+
+            @Override
+            public boolean onJsPrompt(WebView view, String url, String message, String def, final JsPromptResult result) {
+                final EditText pole = new EditText(MainActivity.this);
+                if (def != null) pole.setText(def);
+                new AlertDialog.Builder(MainActivity.this).setMessage(message).setView(pole)
+                    .setPositiveButton("OK", new DialogInterface.OnClickListener() {
+                        @Override public void onClick(DialogInterface d, int w) { result.confirm(pole.getText().toString()); }
+                    })
+                    .setNegativeButton("Anuluj", new DialogInterface.OnClickListener() {
+                        @Override public void onClick(DialogInterface d, int w) { result.cancel(); }
+                    })
+                    .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                        @Override public void onCancel(DialogInterface d) { result.cancel(); }
+                    }).show();
+                return true;
             }
         });
 
