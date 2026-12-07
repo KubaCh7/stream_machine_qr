@@ -61,17 +61,37 @@ else
 fi
 
 # 3. Apka na telefon (kabel USB)
+uwaga() { printf '\033[33m! %s\033[0m\n' "$1"; }
+stan_telefonu() {
+  local linia
+  linia="$(adb devices 2>/dev/null | sed -n '2,$p' | grep -v '^[[:space:]]*$' | head -1)"
+  case "$linia" in
+    *unauthorized*) echo "unauthorized" ;;
+    *offline*) echo "offline" ;;
+    *device) echo "device" ;;
+    *) echo "brak" ;;
+  esac
+}
 if command -v adb >/dev/null 2>&1; then
   adb start-server >/dev/null 2>&1
-  STAN="$(adb get-state 2>/dev/null)"
+  STAN="$(stan_telefonu)"
+  if [ "$STAN" != "device" ]; then
+    # Pierwsze polaczenie z tym komputerem: telefon pyta "Zezwolic na debugowanie USB?"
+    uwaga "Odblokuj telefon. W okienku 'Zezwolic na debugowanie USB?' zaznacz 'Zawsze zezwalaj z tego komputera' i stuknij 'Zezwol'. Czekam do 60 s..."
+    for _ in $(seq 1 30); do
+      sleep 2
+      STAN="$(stan_telefonu)"
+      [ "$STAN" = "device" ] && break
+    done
+  fi
   if [ "$STAN" = "device" ]; then
-    # MIUI pyta "Zainstalowac przez USB?" i po ok. 10 s samo odrzuca: do 3 prob
+    # Okienka przy instalacji: Xiaomi "Zainstalowac przez USB?" (ok. 10 s), Play Protect "Zainstaluj mimo to" (z GApps)
     for PROBA in 1 2 3; do
-      printf '\033[33m! Odblokuj telefon i trzymaj go w rece: gdy pojawi sie okienko, od razu stuknij "Zainstaluj" (masz ok. 10 s). Proba %s z 3.\033[0m\n' "$PROBA"
+      uwaga "Trzymaj telefon odblokowany. Jesli pojawi sie okienko ('Zainstaluj', 'Zainstaluj mimo to'), od razu je zatwierdz. Proba $PROBA z 3."
       WYNIK="$(adb install -r "$DIR/android/DeckQR.apk" 2>&1)"
       case "$WYNIK" in
         *Success*) break ;;
-        *"canceled by user"*|*USER_RESTRICTED*)
+        *"canceled by user"*|*USER_RESTRICTED*|*VERIFICATION_FAILURE*|*INSTALL_FAILED_ABORTED*)
           [ "$PROBA" -lt 3 ] && { info "Nie zatwierdzone na telefonie. Probuje jeszcze raz za 3 s..."; sleep 3; } ;;
         *) break ;;
       esac
@@ -79,16 +99,21 @@ if command -v adb >/dev/null 2>&1; then
     if adb shell pm list packages 2>/dev/null | grep -q "pl.streamdeck.deckqr"; then
       ok "Apka Deck QR jest na telefonie (szukaj jej w szufladzie aplikacji)"
     else
-      blad "Nie udalo sie zainstalowac apki na telefonie:"
+      blad "Nie udalo sie zainstalowac apki na telefonie. Blad z telefonu:"
       echo "$WYNIK" | tail -3
       case "$WYNIK" in
-        *"canceled by user"*) info "Okienko na telefonie nie zostalo zatwierdzone na czas. Wklej polecenie jeszcze raz i od razu stuknij 'Zainstaluj'." ;;
-        *USER_RESTRICTED*) info "Na telefonie: Ustawienia > Ustawienia dodatkowe > Opcje programisty > wlacz 'Instaluj przez USB', potem wklej polecenie jeszcze raz." ;;
-        *) info "Deck dziala tez w przegladarce: po zeskanowaniu kodu stuknij 'Zostan w przegladarce'." ;;
+        *VERIFICATION_FAILURE*) info "Zablokowal Play Protect. Na telefonie: Ustawienia > System > Opcje programisty > wylacz 'Weryfikuj aplikacje z USB' (albo w okienku Play Protect stuknij 'Zainstaluj mimo to') i wklej polecenie jeszcze raz." ;;
+        *"canceled by user"*|*INSTALL_FAILED_ABORTED*) info "Okienko na telefonie nie zostalo zatwierdzone na czas. Wklej polecenie jeszcze raz i od razu stuknij 'Zainstaluj'." ;;
+        *USER_RESTRICTED*) info "Telefon blokuje instalacje przez USB. Xiaomi: Opcje programisty > wlacz 'Instaluj przez USB'. Potem wklej polecenie jeszcze raz." ;;
+        *UPDATE_INCOMPATIBLE*|*SIGNATURES*) info "Na telefonie jest inna wersja Deck QR. Odinstaluj ja (przytrzymaj ikone > Odinstaluj) i wklej polecenie jeszcze raz." ;;
+        *INSUFFICIENT_STORAGE*) info "Za malo miejsca na telefonie. Zwolnij troche miejsca i wklej polecenie jeszcze raz." ;;
+        *) info "Wklej ten blad do rozmowy. Deck dziala tez w przegladarce: po zeskanowaniu kodu stuknij 'Zostan w przegladarce'." ;;
       esac
     fi
+  elif [ "$STAN" = "unauthorized" ]; then
+    blad "Telefon nie zezwolil na debugowanie USB. Odlacz i podlacz kabel, stuknij 'Zezwol' (z zaznaczonym 'Zawsze') i wklej polecenie jeszcze raz."
   else
-    blad "Nie widze telefonu (stan: ${STAN:-brak}). Podlacz kabel, na telefonie stuknij 'Zezwol' na debugowanie USB i wklej polecenie jeszcze raz."
+    blad "Nie widze telefonu (stan: $STAN). Sprawdz kabel i czy na telefonie jest wlaczone: Ustawienia > System > Opcje programisty > Debugowanie USB (Opcje programisty wlaczasz: Ustawienia > Informacje o telefonie > 7x 'Numer kompilacji')."
     adb devices
   fi
 else

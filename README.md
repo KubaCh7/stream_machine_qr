@@ -67,9 +67,12 @@ adb shell pm list packages | grep deckqr
 | Co wypisało | Co zrobić |
 | --- | --- |
 | `command not found: adb` | Zainstaluj: `brew install android-platform-tools`. Gdy brakuje też `brew`: najpierw `eval "$(/opt/homebrew/bin/brew shellenv)"`, a jeśli to nie pomoże, zainstaluj Homebrew ze strony [brew.sh](https://brew.sh). |
-| `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user` | Na telefonie było okienko „Zainstalować przez USB?” z odliczaniem ok. 10 s i nie zostało zatwierdzone. Wklej polecenie jeszcze raz, trzymaj telefon odblokowany i od razu stuknij **Zainstaluj** (skrypt sam próbuje do 3 razy). |
-| `INSTALL_FAILED_USER_RESTRICTED` (bez okienka) | Na telefonie: **Ustawienia → Ustawienia dodatkowe → Opcje programisty → Instaluj przez USB** (MIUI może wymagać konta Mi i karty SIM). Potem jeszcze raz `adb install` i zatwierdź na telefonie. |
-| pusta lista pod `adb devices` albo `unauthorized` | Odłącz i podłącz kabel, na telefonie stuknij **Zezwól** na debugowanie USB. |
+| okienko **„Zezwolić na debugowanie USB?”** albo `unauthorized` | Pojawia się przy pierwszym połączeniu z komputerem (też na Samsungu z LineageOS). Zaznacz **Zawsze zezwalaj z tego komputera** i stuknij **Zezwól**. Skrypt czeka na to do 60 s. |
+| `INSTALL_FAILED_VERIFICATION_FAILURE` | Zablokował **Play Protect** (LineageOS z usługami Google). W okienku stuknij **Zainstaluj mimo to** albo wyłącz **Ustawienia → System → Opcje programisty → Weryfikuj aplikacje z USB** i wklej polecenie jeszcze raz. |
+| `Install canceled by user` | Okienko instalacji na telefonie nie zostało zatwierdzone na czas (na Xiaomi „Zainstalować przez USB?” znika po ok. 10 s). Wklej polecenie jeszcze raz i od razu zatwierdź (skrypt sam próbuje do 3 razy). |
+| `INSTALL_FAILED_USER_RESTRICTED` (bez okienka) | Xiaomi: **Opcje programisty → Instaluj przez USB** (MIUI może wymagać konta Mi i karty SIM). Potem polecenie jeszcze raz. |
+| `INSTALL_FAILED_UPDATE_INCOMPATIBLE` | Na telefonie jest inna wersja Deck QR: odinstaluj ją (przytrzymaj ikonę → Odinstaluj) i wklej polecenie jeszcze raz. |
+| pusta lista pod `adb devices` | Sprawdź kabel i **Ustawienia → System → Opcje programisty → Debugowanie USB** (Opcje programisty włączasz: Ustawienia → Informacje o telefonie → 7× „Numer kompilacji”). |
 | `Success` i `package:pl.streamdeck.deckqr` | Apka jest zainstalowana: szukaj **Deck QR** w szufladzie aplikacji (przesuń w górę na ekranie głównym). |
 
 Gdy instalacji nic nie odblokuje (np. FRP), Deck QR działa tak samo w przeglądarce: po zeskanowaniu kodu stuknij **Zostań w przeglądarce**, potem menu ⋮ → **Dodaj do ekranu głównego**.
