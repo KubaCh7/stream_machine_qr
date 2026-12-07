@@ -50,7 +50,7 @@ adb shell pm list packages | grep deckqr
 | Co wypisało | Co zrobić |
 | --- | --- |
 | `command not found: adb` | Zainstaluj: `brew install android-platform-tools`. Gdy brakuje też `brew`: najpierw `eval "$(/opt/homebrew/bin/brew shellenv)"`, a jeśli to nie pomoże, zainstaluj Homebrew ze strony [brew.sh](https://brew.sh). |
-| okienko **„Zezwolić na debugowanie USB?”** albo `unauthorized` | Pojawia się przy pierwszym połączeniu z komputerem (też na Samsungu z LineageOS). Zaznacz **Zawsze zezwalaj z tego komputera** i stuknij **Zezwól**. Skrypt czeka na to do 60 s. |
+| okienko **„Zezwolić na debugowanie USB?”** albo `unauthorized` | Pojawia się przy pierwszym połączeniu z komputerem (też na Samsungu z LineageOS). Zaznacz **Zawsze zezwalaj z tego komputera** i stuknij **Zezwól**. Skrypt czeka na to do 60 s i pokazuje, co widzi `adb`. Gdy mimo zgody zostaje `unauthorized`: **Opcje programisty → Odwołaj autoryzacje debugowania USB**, odłącz i podłącz kabel, zezwól jeszcze raz. Jeśli podłączone są dwa telefony, skrypt instaluje na każdym zatwierdzonym. |
 | `INSTALL_FAILED_VERIFICATION_FAILURE` | Zablokował **Play Protect** (LineageOS z usługami Google). W okienku stuknij **Zainstaluj mimo to** albo wyłącz **Ustawienia → System → Opcje programisty → Weryfikuj aplikacje z USB** i wklej polecenie jeszcze raz. |
 | `Install canceled by user` | Okienko instalacji na telefonie nie zostało zatwierdzone na czas (na Xiaomi „Zainstalować przez USB?” znika po ok. 10 s). Wklej polecenie jeszcze raz i od razu zatwierdź (skrypt sam próbuje do 3 razy). |
 | `INSTALL_FAILED_USER_RESTRICTED` (bez okienka) | Xiaomi: **Opcje programisty → Instaluj przez USB** (MIUI może wymagać konta Mi i karty SIM). Potem polecenie jeszcze raz. |
