@@ -18,7 +18,7 @@ New-Item -ItemType Directory -Force "$out\gen", "$out\classes", "$out\dex" | Out
 # 1. Zasoby (ikona) + manifest
 Invoke-Tool "$bt\aapt2.exe" compile --dir "$here\res" -o "$out\res.zip"
 Invoke-Tool "$bt\aapt2.exe" link -o "$out\unsigned.apk" -I $jar --manifest "$here\AndroidManifest.xml" `
-    --java "$out\gen" --min-sdk-version 21 --target-sdk-version 30 "$out\res.zip"
+    --java "$out\gen" --min-sdk-version 21 --target-sdk-version 36 "$out\res.zip"
 
 # 2. Java -> .class -> classes.dex
 $src = Get-ChildItem "$here\src", "$out\gen" -Recurse -Filter *.java | ForEach-Object FullName
