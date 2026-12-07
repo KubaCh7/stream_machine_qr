@@ -67,7 +67,8 @@ adb shell pm list packages | grep deckqr
 | Co wypisało | Co zrobić |
 | --- | --- |
 | `command not found: adb` | Zainstaluj: `brew install android-platform-tools`. Gdy brakuje też `brew`: najpierw `eval "$(/opt/homebrew/bin/brew shellenv)"`, a jeśli to nie pomoże, zainstaluj Homebrew ze strony [brew.sh](https://brew.sh). |
-| `INSTALL_FAILED_USER_RESTRICTED` | Na telefonie: **Ustawienia → Ustawienia dodatkowe → Opcje programisty → Instaluj przez USB** (MIUI może wymagać konta Mi i karty SIM). Potem jeszcze raz `adb install` i zatwierdź na telefonie. |
+| `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user` | Na telefonie było okienko „Zainstalować przez USB?” z odliczaniem ok. 10 s i nie zostało zatwierdzone. Wklej polecenie jeszcze raz, trzymaj telefon odblokowany i od razu stuknij **Zainstaluj** (skrypt sam próbuje do 3 razy). |
+| `INSTALL_FAILED_USER_RESTRICTED` (bez okienka) | Na telefonie: **Ustawienia → Ustawienia dodatkowe → Opcje programisty → Instaluj przez USB** (MIUI może wymagać konta Mi i karty SIM). Potem jeszcze raz `adb install` i zatwierdź na telefonie. |
 | pusta lista pod `adb devices` albo `unauthorized` | Odłącz i podłącz kabel, na telefonie stuknij **Zezwól** na debugowanie USB. |
 | `Success` i `package:pl.streamdeck.deckqr` | Apka jest zainstalowana: szukaj **Deck QR** w szufladzie aplikacji (przesuń w górę na ekranie głównym). |
 

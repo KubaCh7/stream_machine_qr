@@ -65,14 +65,24 @@ if command -v adb >/dev/null 2>&1; then
   adb start-server >/dev/null 2>&1
   STAN="$(adb get-state 2>/dev/null)"
   if [ "$STAN" = "device" ]; then
-    info "Instaluje Deck QR na telefonie (zatwierdz na telefonie, jesli zapyta)..."
-    WYNIK="$(adb install -r "$DIR/android/DeckQR.apk" 2>&1)"
+    # MIUI pyta "Zainstalowac przez USB?" i po ok. 10 s samo odrzuca: do 3 prob
+    for PROBA in 1 2 3; do
+      printf '\033[33m! Odblokuj telefon i trzymaj go w rece: gdy pojawi sie okienko, od razu stuknij "Zainstaluj" (masz ok. 10 s). Proba %s z 3.\033[0m\n' "$PROBA"
+      WYNIK="$(adb install -r "$DIR/android/DeckQR.apk" 2>&1)"
+      case "$WYNIK" in
+        *Success*) break ;;
+        *"canceled by user"*|*USER_RESTRICTED*)
+          [ "$PROBA" -lt 3 ] && { info "Nie zatwierdzone na telefonie. Probuje jeszcze raz za 3 s..."; sleep 3; } ;;
+        *) break ;;
+      esac
+    done
     if adb shell pm list packages 2>/dev/null | grep -q "pl.streamdeck.deckqr"; then
       ok "Apka Deck QR jest na telefonie (szukaj jej w szufladzie aplikacji)"
     else
       blad "Nie udalo sie zainstalowac apki na telefonie:"
       echo "$WYNIK" | tail -3
       case "$WYNIK" in
+        *"canceled by user"*) info "Okienko na telefonie nie zostalo zatwierdzone na czas. Wklej polecenie jeszcze raz i od razu stuknij 'Zainstaluj'." ;;
         *USER_RESTRICTED*) info "Na telefonie: Ustawienia > Ustawienia dodatkowe > Opcje programisty > wlacz 'Instaluj przez USB', potem wklej polecenie jeszcze raz." ;;
         *) info "Deck dziala tez w przegladarce: po zeskanowaniu kodu stuknij 'Zostan w przegladarce'." ;;
       esac
