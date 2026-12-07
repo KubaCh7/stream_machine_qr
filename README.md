@@ -15,6 +15,8 @@ To osobna wersja projektu [stream_machine](https://github.com/KubaCh7/stream_mac
 Skopiuj całość i wklej do Terminala. Komendy instalują **Deck QR** na telefonie, pobierają apkę na komputer do `~/Downloads/stream_machine_qr` i ją uruchamiają. Jeśli masz zwykły [stream_machine](https://github.com/KubaCh7/stream_machine), wyłączają go i biorą z niego Twoje przyciski.
 
 ```
+command -v brew >/dev/null || eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null || /usr/local/bin/brew shellenv 2>/dev/null)"
+command -v adb >/dev/null || brew install android-platform-tools
 cd ~/Downloads
 curl -L -o DeckQR.apk https://github.com/KubaCh7/stream_machine_qr/raw/main/android/DeckQR.apk
 adb install -r DeckQR.apk
@@ -31,7 +33,7 @@ xattr -dr com.apple.quarantine . 2>/dev/null
 ./start.command
 ```
 
-Potem zeskanuj kod QR aparatem telefonu (telefon w tej samej sieci Wi‑Fi) i stuknij **Otwórz w aplikacji Deck QR**. Te same komendy później aktualizują deck do najnowszej wersji. Potrzebne: `adb` (`brew install android-platform-tools`) i włączone debugowanie USB na telefonie.
+Potem zeskanuj kod QR aparatem telefonu (telefon w tej samej sieci Wi‑Fi) i stuknij **Otwórz w aplikacji Deck QR**. Te same komendy później aktualizują deck do najnowszej wersji. Potrzebne: [Homebrew](https://brew.sh) (z niego komendy same doinstalują `adb`, jeśli go brakuje) i włączone debugowanie USB na telefonie.
 
 ### Apki Deck QR nie ma na telefonie
 
@@ -45,6 +47,7 @@ adb shell pm list packages | grep deckqr
 
 | Co wypisało | Co zrobić |
 | --- | --- |
+| `command not found: adb` | Zainstaluj: `brew install android-platform-tools`. Gdy brakuje też `brew`: najpierw `eval "$(/opt/homebrew/bin/brew shellenv)"`, a jeśli to nie pomoże, zainstaluj Homebrew ze strony [brew.sh](https://brew.sh). |
 | `INSTALL_FAILED_USER_RESTRICTED` | Na telefonie: **Ustawienia → Ustawienia dodatkowe → Opcje programisty → Instaluj przez USB** (MIUI może wymagać konta Mi i karty SIM). Potem jeszcze raz `adb install` i zatwierdź na telefonie. |
 | pusta lista pod `adb devices` albo `unauthorized` | Odłącz i podłącz kabel, na telefonie stuknij **Zezwól** na debugowanie USB. |
 | `Success` i `package:pl.streamdeck.deckqr` | Apka jest zainstalowana: szukaj **Deck QR** w szufladzie aplikacji (przesuń w górę na ekranie głównym). |
