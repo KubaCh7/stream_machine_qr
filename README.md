@@ -10,6 +10,29 @@ To osobna wersja projektu [stream_machine](https://github.com/KubaCh7/stream_mac
   <a href="https://github.com/KubaCh7/stream_machine_qr/archive/refs/heads/main.zip"><img alt="Pobierz apkę na komputer" src="https://img.shields.io/badge/Pobierz-apka%20na%20komputer-0078d4?style=for-the-badge&logo=python&logoColor=white"></a>
 </p>
 
+### Szybka instalacja z Maca (telefon podłączony kablem)
+
+Skopiuj całość i wklej do Terminala. Komendy instalują **Deck QR** na telefonie, pobierają apkę na komputer do `~/Downloads/stream_machine_qr` i ją uruchamiają. Jeśli masz zwykły [stream_machine](https://github.com/KubaCh7/stream_machine), wyłączają go i biorą z niego Twoje przyciski.
+
+```
+cd ~/Downloads
+curl -L -o DeckQR.apk https://github.com/KubaCh7/stream_machine_qr/raw/main/android/DeckQR.apk
+adb install -r DeckQR.apk
+[ -x ~/Downloads/stream_machine/stop.command ] && ~/Downloads/stream_machine/stop.command
+[ -x ~/Downloads/stream_machine_qr/stop.command ] && ~/Downloads/stream_machine_qr/stop.command
+curl -L -o /tmp/deckqr.zip https://github.com/KubaCh7/stream_machine_qr/archive/refs/heads/main.zip
+rm -rf /tmp/stream_machine_qr-main && unzip -oq /tmp/deckqr.zip -d /tmp
+mkdir -p ~/Downloads/stream_machine_qr
+rsync -a --exclude config.json /tmp/stream_machine_qr-main/ ~/Downloads/stream_machine_qr/
+cd ~/Downloads/stream_machine_qr
+[ -f config.json ] || cp ~/Downloads/stream_machine/config.json . 2>/dev/null || cp /tmp/stream_machine_qr-main/config.json .
+chmod +x *.command
+xattr -dr com.apple.quarantine . 2>/dev/null
+./start.command
+```
+
+Potem zeskanuj kod QR aparatem telefonu (telefon w tej samej sieci Wi‑Fi) i stuknij **Otwórz w aplikacji Deck QR**. Te same komendy później aktualizują deck do najnowszej wersji. Potrzebne: `adb` (`brew install android-platform-tools`) i włączone debugowanie USB na telefonie.
+
 ## Dwie aplikacje
 
 | Aplikacja | Co robi |
