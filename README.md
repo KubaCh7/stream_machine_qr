@@ -1,35 +1,9 @@
 # stream_machine_qr
 
-## Komendy do skopiowania (Mac, Terminal)
-
-**Zainstaluj albo zaktualizuj** (telefon na kablu; zawsze to samo polecenie):
+**Mac: wklej do Terminala (telefon na kablu). Instaluje i aktualizuje wszystko:**
 
 ```
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/KubaCh7/stream_machine_qr/main/instaluj.sh)"
-```
-
-**Pokaż kod QR** do zeskanowania telefonem:
-
-```
-~/Downloads/stream_machine_qr/polacz.command
-```
-
-**Włącz deck:**
-
-```
-~/Downloads/stream_machine_qr/start.command
-```
-
-**Wyłącz deck:**
-
-```
-~/Downloads/stream_machine_qr/stop.command
-```
-
-**Sprawdź telefon i apkę** (wklej wynik, jeśli coś nie działa):
-
-```
-adb devices; adb shell pm list packages | grep deckqr; tail -20 ~/Downloads/stream_machine_qr/deck.log
 ```
 
 Stream deck z telefonu z Androidem, **łączony kodem QR przez Wi‑Fi** (kabel nie jest potrzebny, ale dalej działa). Telefon pokazuje przyciski, a komputer wykonuje akcje: muzyka, głośność, mikrofon i deafen w Discordzie, pulpit, otwieranie aplikacji i stron, zamykanie aplikacji. Działa na **Windowsie i macOS**.
@@ -53,6 +27,15 @@ Polecenie samo:
 - na końcu napisze ✔ albo ✘ i co zrobić, jeśli coś nie wyszło.
 
 Potem zeskanuj kod QR aparatem telefonu (to samo Wi‑Fi) i stuknij **Otwórz w aplikacji Deck QR**. Na telefonie włączone musi być debugowanie USB.
+
+### Inne komendy (Mac)
+
+| Co | Komenda |
+| --- | --- |
+| Pokaż kod QR | `~/Downloads/stream_machine_qr/polacz.command` |
+| Włącz deck | `~/Downloads/stream_machine_qr/start.command` |
+| Wyłącz deck | `~/Downloads/stream_machine_qr/stop.command` |
+| Sprawdź telefon i apkę | `adb devices; adb shell pm list packages \| grep deckqr; tail -20 ~/Downloads/stream_machine_qr/deck.log` |
 
 ### Apki Deck QR nie ma na telefonie
 
