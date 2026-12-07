@@ -1,0 +1,11 @@
+__pycache__/
+.taste-skill/
+android/build/
+*.keystore
+*.apk.idsig
+deck.log
+*.exe
+build/
+dist/
+*.spec
+klucz.txt

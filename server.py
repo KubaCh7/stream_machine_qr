@@ -1,0 +1,1329 @@
+"""
+Stream deck z telefonu: serwer na Windowsie albo macOS.
+Telefon laczy sie po kablu USB (adb reverse), wiec nic nie jest wystawione do sieci.
+Uruchom: start.bat (Windows), start.command (macOS) albo: python server.py
+"""
+import hmac
+import json
+import secrets
+import socket
+import re
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+# Jako Deck.exe (PyInstaller) pliki (config.json, web/) leza obok exe, a nie w folderze tymczasowym
+FROZEN = getattr(sys, "frozen", False)
+ROOT = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
+CONFIG_PATH = ROOT / "config.json"
+WEB = ROOT / "web"
+WIN = sys.platform == "win32"
+MAC = sys.platform == "darwin"
+if MAC:
+    sys.path.insert(0, str(ROOT))
+    import mac  # noqa: E402  (akcje na macOS)
+
+# Bez tego przy pythonw.exe kazde wywolanie adb/cmd mignie czarnym oknem
+NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+
+# Kody klawiszy Windows (Virtual-Key codes)
+VK = {
+    "ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B,
+    "enter": 0x0D, "esc": 0x1B, "tab": 0x09, "space": 0x20, "backspace": 0x08,
+    "printscreen": 0x2C, "delete": 0x2E, "home": 0x24, "end": 0x23,
+    "pageup": 0x21, "pagedown": 0x22,
+    "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "play_pause": 0xB3, "next": 0xB0, "prev": 0xB1, "stop": 0xB2,
+    "vol_up": 0xAF, "vol_down": 0xAE, "mute": 0xAD,
+}
+VK.update({f"f{i}": 0x6F + i for i in range(1, 25)})       # f1..f24
+VK.update({chr(c).lower(): c for c in range(0x41, 0x5B)})  # a..z
+VK.update({str(d): 0x30 + d for d in range(10)})            # 0..9
+
+# Klawisze, ktore Windows traktuje jako "rozszerzone" (potrzebna flaga)
+EXTENDED = {0x5B, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x26, 0x28, 0x25, 0x27,
+            0xB3, 0xB0, 0xB1, 0xB2, 0xAF, 0xAE, 0xAD}
+
+
+def load_config():
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+
+CONFIG_LOCK = threading.Lock()
+
+
+def save_config(cfg):
+    """Zapis atomowy: najpierw plik tymczasowy, potem podmiana (nie ma polowicznie zapisanego configu)."""
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, CONFIG_PATH)
+
+
+def normalize_url(raw):
+    """Dopisuje https:// gdy brak; przepuszcza tylko http/https (nic innego nie otworzymy z telefonu)."""
+    from urllib.parse import urlparse
+    url = (raw or "").strip()
+    if not url:
+        raise ValueError("Pusty adres")
+    if "://" not in url:
+        url = "https://" + url
+    import re
+    p = urlparse(url)
+    if p.scheme not in ("http", "https") or not p.netloc or any(c in url for c in " \"<>\r\n\t"):
+        raise ValueError("Nieprawidlowy adres")
+    host = p.hostname or ""
+    if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)*|\[[0-9a-f:.]+\]", host):
+        raise ValueError("Nieprawidlowy adres")
+    try:
+        p.port                                   # np. "javascript:alert(1)" -> port "alert(1)" -> blad
+    except ValueError:
+        raise ValueError("Nieprawidlowy adres")
+    return url
+
+
+def brave_path():
+    """Sciezka do brave.exe z rejestru (App Paths)."""
+    import winreg
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\brave.exe") as k:
+                p = winreg.QueryValue(k, None)
+                if p and Path(p).is_file():
+                    return p
+        except OSError:
+            pass
+    return None
+
+
+FAV_DIR = WEB / "favicons"
+FAV_TYPES = {"image/png": "png", "image/x-icon": "ico", "image/vnd.microsoft.icon": "ico", "image/svg+xml": "svg",
+             "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
+FAV_CTYPE = {"png": "image/png", "ico": "image/x-icon", "svg": "image/svg+xml", "jpg": "image/jpeg",
+             "webp": "image/webp", "gif": "image/gif"}
+
+
+def fetch_favicon(url):
+    """Ikona strony pobrana z niej samej (bez uslug posrednich). Zwraca nazwe pliku w web/favicons albo None."""
+    import hashlib
+    import urllib.request
+    from html.parser import HTMLParser
+    from urllib.parse import urljoin, urlparse
+
+    ua = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"}
+
+    def get(u, limit):
+        with urllib.request.urlopen(urllib.request.Request(u, headers=ua), timeout=6) as r:
+            if urlparse(r.geturl()).scheme not in ("http", "https"):
+                raise ValueError("zly adres")
+            return r.read(limit), r.headers.get_content_type(), r.geturl()
+
+    class Linki(HTMLParser):
+        def __init__(self):
+            super().__init__(); self.ikony = []
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            rel = (a.get("rel") or "").lower()
+            if tag == "link" and "icon" in rel and a.get("href"):
+                size = max([int(s.split("x")[0]) for s in (a.get("sizes") or "").lower().split() if "x" in s and s.split("x")[0].isdigit()] or [0])
+                # SVG na koncu: czesto jest jednokolorowy (np. czarny) i znika na ciemnym przycisku
+                prio = 3 if "apple-touch-icon" in rel else (0 if (a.get("type") == "image/svg+xml" or a["href"].endswith(".svg")) else 1)
+                self.ikony.append((prio, size, a["href"]))
+
+    kandydaci = []
+    host = urlparse(url).hostname or "x"
+    # Uslugi Google (classroom.google.com, drive.google.com...) bez logowania przekierowuja na strone logowania,
+    # wiec ich prawdziwa ikona bierze sie z oficjalnych ikon produktow Google
+    if host.endswith(".google.com") and host.count(".") == 2:
+        prod = {"mail": "gmail", "docs": "docs", "sheets": "sheets", "slides": "slides"}.get(host.split(".")[0], host.split(".")[0])
+        kandydaci += [f"https://www.gstatic.com/images/branding/product/2x/{prod}_2020q4_96dp.png",
+                      f"https://www.gstatic.com/images/branding/product/2x/{prod}_96dp.png"]
+    try:
+        html, _, final = get(url, 400_000)                 # wystarczy poczatek strony (<head>)
+        # Przekierowanie na inna strone (np. logowanie): jej ikona nie jest ikona tej strony
+        if (urlparse(final).hostname or "") == host or (urlparse(final).hostname or "").endswith("." + host):
+            p = Linki(); p.feed(html.decode("utf-8", "replace"))
+            kandydaci += [urljoin(final, h) for _, _, h in sorted(p.ikony, key=lambda x: (x[0], x[1]), reverse=True)]
+    except Exception:
+        pass
+    kandydaci.append(urljoin(url, "/favicon.ico"))
+    FAV_DIR.mkdir(exist_ok=True)
+    for k in kandydaci[:8]:
+        try:
+            if urlparse(k).scheme not in ("http", "https"):
+                continue
+            data, ctype, gdzie = get(k, 300_001)
+            if "accounts.google.com" in gdzie or "/ServiceLogin" in gdzie:
+                continue                                     # wyladowalismy na logowaniu
+            if len(data) > 300_000 or len(data) < 50:
+                continue
+            ext = FAV_TYPES.get(ctype) or (k.rsplit(".", 1)[-1].lower() if k.rsplit(".", 1)[-1].lower() in FAV_CTYPE else None)
+            if not ext:
+                continue
+            name = f"{hashlib.sha1(host.encode()).hexdigest()[:12]}.{ext}"
+            (FAV_DIR / name).write_bytes(data)
+            return name
+        except Exception:
+            continue
+    return None
+
+
+# ---------------- Aplikacje z komputera (dodawane z telefonu) ----------------
+APPS_CACHE = {"t": 0.0, "list": []}
+APPS_LOCK = threading.Lock()
+
+
+def lista_apek(fresh=False):
+    """Lista aplikacji z komputera (menu Start / Programy), trzymana 2 min, zeby telefon nie czekal za kazdym razem."""
+    import apki
+    with APPS_LOCK:
+        if fresh or time.time() - APPS_CACHE["t"] > 120 or not APPS_CACHE["list"]:
+            APPS_CACHE["list"] = apki.lista()
+            APPS_CACHE["t"] = time.time()
+        return APPS_CACHE["list"]
+
+
+def edytowalny(b):
+    """Z telefonu mozna zmieniac: puste miejsca, strony i aplikacje dodane z listy (z telefonu albo z okna ustawien)."""
+    return b.get("action") in ("url", "empty") or (b.get("action") == "open" and b.get("mine"))
+
+
+def dopilnuj_pustego(cfg, group):
+    """Po zajeciu pustego miejsca: dodaj nowe puste na koncu tej grupy, zeby z telefonu zawsze dalo sie dodac kolejny."""
+    btns = cfg["buttons"]
+    if any(b.get("group") == group and b.get("action") == "empty" for b in btns):
+        return
+    last = max((k for k, b in enumerate(btns) if b.get("group") == group), default=len(btns) - 1)
+    btns.insert(last + 1, {"group": group, "label": "Pusty", "icon": "plus", "color": "#64748b", "action": "empty"})
+
+
+def ustaw_ikone_apki_w_tle(app_id, name):
+    """Ikona apki trwa ok. 2 s (PowerShell), wiec w tle; potem podmienia litere na prawdziwa ikone."""
+    def praca():
+        import apki
+        n = apki.ikona(app_id, name, WEB / "icons")
+        if not n:
+            return
+        cel = apki.cel(app_id)["target"]
+        with CONFIG_LOCK:
+            cfg = load_config()
+            zmiana = False
+            for b in cfg["buttons"]:
+                if b.get("action") == "open" and b.get("mine") and b.get("target") == cel and b.get("icon") != f"app:{n}":
+                    b["icon"] = f"app:{n}"; zmiana = True
+            if zmiana:
+                save_config(cfg)
+        print(f"  ikona apki: {n}")
+    threading.Thread(target=praca, daemon=True).start()
+
+
+def ustaw_ikone_w_tle(i, url):
+    """Po zapisie adresu: w tle pobierz ikone strony i wstaw do przycisku (jesli adres sie w miedzyczasie nie zmienil)."""
+    def praca():
+        name = fetch_favicon(url)
+        if not name:
+            return
+        with CONFIG_LOCK:
+            cfg = load_config()
+            if i < len(cfg["buttons"]) and cfg["buttons"][i].get("url") == url:
+                cfg["buttons"][i]["icon"] = "fav:" + name
+                save_config(cfg)
+        print(f"  ikona strony: {name}")
+    threading.Thread(target=praca, daemon=True).start()
+
+
+# Na Macu przycisk Brave pokazuje i otwiera Safari (strony tez ida do Safari, patrz mac.open_url)
+SAFARI_IKONA = ["globe"]
+
+
+def ikona_safari():
+    """Prawdziwa ikona Safari z systemu (sips) -> web/icons/safari.png; bez niej zostaje globus."""
+    import apki
+    for app in ("/Applications/Safari.app", "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"):
+        if os.path.isdir(app) and apki.ikona(app, "Safari", WEB / "icons"):
+            SAFARI_IKONA[0] = "app:safari"
+            return
+
+
+def mac_przegladarka(b):
+    if not MAC or b.get("action") != "open":
+        return b
+    t = b.get("target_mac", b.get("target"))
+    if not (isinstance(t, str) and t.strip().lower() in ("brave", "brave browser")):
+        return b
+    label = "Safari" if str(b.get("label", "")).strip().lower() in ("brave", "brave browser", "") else b["label"]
+    return dict(b, target_mac="Safari", label=label, icon=SAFARI_IKONA[0])
+
+
+def open_url(btn):
+    url = normalize_url(btn.get("url"))
+    if MAC:
+        return mac.open_url(url, btn.get("private", True))
+    if not WIN:
+        print("  [test] otwieram:", url)
+        return
+    brave = brave_path()
+    if brave:
+        args = [brave] + (["--incognito"] if btn.get("private", True) else []) + [url]
+        subprocess.Popen(args, creationflags=NO_WINDOW)   # lista argumentow, bez powloki
+    else:
+        os.startfile(url)                                  # awaryjnie: domyslna przegladarka
+
+
+def press_keys(names):
+    """Wciska kombinacje (np. ctrl+shift+m) i puszcza w odwrotnej kolejnosci."""
+    if MAC:
+        return mac.press_keys(names)
+    if not WIN:
+        print("  [test] klawisze:", "+".join(names))
+        return
+    import ctypes
+    user32 = ctypes.windll.user32
+    codes = []
+    for n in names:
+        key = n.lower()
+        if key not in VK:
+            raise ValueError(f"Nieznany klawisz: {n}")
+        codes.append(VK[key])
+    # Kod skanowania (scan code) obok kodu wirtualnego: bez niego czesc programow
+    # (np. globalne skroty Discorda) moze nie rozpoznac klawisza.
+    scans = [user32.MapVirtualKeyW(c, 0) & 0xFF for c in codes]
+    # Krotkie przerwy (8 ms): szybciej niz wczesniej (20 ms), a programy nadal widza kombinacje
+    for c, s in zip(codes, scans):
+        user32.keybd_event(c, s, 1 if c in EXTENDED else 0, 0)
+        time.sleep(0.008)
+    for c, s in zip(reversed(codes), reversed(scans)):
+        user32.keybd_event(c, s, (1 if c in EXTENDED else 0) | 2, 0)
+        time.sleep(0.008)
+
+
+def find_discord_window():
+    """Glowne okno Discorda (takze schowane w zasobniku). Zwraca (hwnd, czy_widoczne) albo (None, False)."""
+    import ctypes
+    from ctypes import wintypes
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    found = []
+
+    exe_of = window_exe
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(hwnd, _):
+        title = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, title, 256)
+        cls = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, cls, 64)
+        # Okno Discorda: klasa Chromium, tytul konczy sie na "Discord" (np. "Znajomi - Discord")
+        if cls.value == "Chrome_WidgetWin_1" and title.value.endswith("Discord") \
+                and exe_of(hwnd).lower().endswith("\\discord.exe"):
+            found.append((hwnd, bool(user32.IsWindowVisible(hwnd))))
+        return True
+
+    user32.EnumWindows(cb, 0)
+    found.sort(key=lambda f: not f[1])  # widoczne najpierw
+    return found[0] if found else (None, False)
+
+
+def bring_to_front(hwnd):
+    """SetForegroundWindow z obejsciem blokady Windows (krotkie wcisniecie Alt)."""
+    import ctypes
+    user32 = ctypes.windll.user32
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user32.keybd_event(0x12, 0, 0, 0)
+    user32.keybd_event(0x12, 0, 2, 0)
+    user32.SetForegroundWindow(hwnd)
+
+
+def discord_keys(names):
+    """Skrot Discorda dziala tylko w jego oknie: na chwile przelacz na Discorda, wcisnij, wroc."""
+    if MAC:
+        return mac.discord_keys(names)
+    if not WIN:
+        print("  [test] discord:", "+".join(names))
+        return
+    import ctypes
+    user32 = ctypes.windll.user32
+    hwnd, visible = find_discord_window()
+    if not hwnd:
+        raise ValueError("Discord nie jest uruchomiony")
+    prev = user32.GetForegroundWindow()
+    was_min = bool(user32.IsIconic(hwnd))
+    if prev != hwnd:
+        if not visible:
+            user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE (byl schowany w zasobniku)
+        bring_to_front(hwnd)
+        time.sleep(0.15)
+    press_keys(names)
+    time.sleep(0.08)
+    if prev and prev != hwnd:
+        if not visible:
+            user32.ShowWindow(hwnd, 0)  # SW_HIDE: z powrotem do zasobnika
+        elif was_min:
+            user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        bring_to_front(prev)
+
+
+# ---------------- Zakoncz: zamykanie aplikacji ----------------
+# Nigdy nie zamykamy tych procesow (powloka Windows, systemowe okna, ten serwer, adb).
+CHRONIONE = {
+    "explorer.exe", "dwm.exe", "csrss.exe", "winlogon.exe", "lockapp.exe", "logonui.exe", "sihost.exe",
+    "searchhost.exe", "searchapp.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe",
+    "textinputhost.exe", "ctfmon.exe", "securityhealthsystray.exe", "securityhealthhost.exe",
+    "systemsettingsbroker.exe", "runtimebroker.exe", "widgets.exe", "widgetservice.exe", "phoneexperiencehost.exe",
+    "python.exe", "pythonw.exe", "adb.exe", "conhost.exe", "openconsole.exe",
+}
+POWLOKA = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow"}
+
+
+def window_exe(hwnd):
+    """Pelna sciezka exe procesu, do ktorego nalezy okno ('' gdy brak dostepu)."""
+    import ctypes
+    from ctypes import wintypes
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    h = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(520)
+        size = wintypes.DWORD(520)
+        return buf.value if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)) else ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def app_windows():
+    """Okna aplikacji jak na pasku zadan / Alt+Tab: widoczne, bez wlasciciela, nie narzedziowe, nie ukryte (cloaked)."""
+    import ctypes
+    from ctypes import wintypes
+    user32, dwm = ctypes.windll.user32, ctypes.windll.dwmapi
+    out = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(h, _):
+        if not user32.IsWindowVisible(h) or user32.GetWindow(h, 4):          # GW_OWNER
+            return True
+        if user32.GetWindowLongW(h, -20) & 0x80:                              # WS_EX_TOOLWINDOW
+            return True
+        cloaked = wintypes.DWORD()
+        dwm.DwmGetWindowAttribute(h, 14, ctypes.byref(cloaked), 4)            # DWMWA_CLOAKED
+        if cloaked.value:
+            return True
+        title = ctypes.create_unicode_buffer(256); user32.GetWindowTextW(h, title, 256)
+        cls = ctypes.create_unicode_buffer(128); user32.GetClassNameW(h, cls, 128)
+        if not title.value or cls.value in POWLOKA:
+            return True
+        pid = wintypes.DWORD(); user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        out.append({"hwnd": h, "pid": pid.value, "exe": window_exe(h), "cls": cls.value, "title": title.value})
+        return True
+
+    user32.EnumWindows(cb, 0)
+    return out
+
+
+def chronione(w, zostaw=()):
+    name = os.path.basename(w["exe"]).lower()
+    if not name:
+        return True                       # brak dostepu (np. program jako administrator) -> nie ruszamy
+    if name == "explorer.exe":
+        return w["cls"] != "CabinetWClass"  # okna folderow mozna zamknac, sama powloka nie
+    return name in CHRONIONE or name in {z.lower() for z in zostaw}
+
+
+def zamknij(okna):
+    """Lagodne zamkniecie (WM_CLOSE, jak klikniecie X): aplikacja moze jeszcze zapytac o zapis."""
+    import ctypes
+    for w in okna:
+        ctypes.windll.user32.PostMessageW(w["hwnd"], 0x0010, 0, 0)
+
+
+def zakoncz_aktywna(zostaw=(), dry=False):
+    """Zamyka aplikacje na wierzchu (wszystkie jej okna)."""
+    if MAC:
+        return mac.zakoncz_aktywna(zostaw, dry)
+    import ctypes
+    user32 = ctypes.windll.user32
+    fg = user32.GetAncestor(user32.GetForegroundWindow(), 3)  # GA_ROOTOWNER
+    okna = app_windows()
+    akt = next((w for w in okna if w["hwnd"] == fg), None)
+    if not akt or chronione(akt, zostaw):
+        raise ValueError("Brak aktywnej aplikacji do zamkniecia")
+    cel = [w for w in okna if w["pid"] == akt["pid"] and not chronione(w, zostaw)]
+    if akt["cls"] == "CabinetWClass":
+        cel = [akt]                       # folder: tylko to jedno okno
+    if not dry:
+        zamknij(cel)
+    return cel
+
+
+def zakoncz_wszystkie(zostaw=(), dry=False):
+    if MAC:
+        return mac.zakoncz_wszystkie(zostaw, dry)
+    cel =[w for w in app_windows() if not chronione(w, zostaw)]
+    if not dry:
+        zamknij(cel)
+    return cel
+
+
+def run_button(btn):
+    action = btn.get("action")
+    if action == "endtask":
+        cel = zakoncz_aktywna(load_config().get("zostaw", []))
+        print("  zamykam:", ", ".join(sorted({os.path.basename(w['exe']) for w in cel})))
+        return
+    if action == "key":
+        press_keys(btn["keys"])
+    elif action == "discord":
+        discord_keys(btn["keys"])
+    elif action == "url":
+        open_url(btn)
+    elif action == "empty":
+        raise ValueError("Pusty przycisk: przytrzymaj go na telefonie, zeby ustawic adres")
+    elif action == "open":
+        # target moze byc jednym napisem albo lista (otwiera kilka rzeczy naraz).
+        # Na macOS najpierw "target_mac" (nazwa aplikacji, np. "Visual Studio Code"), jesli jest.
+        target = mac_przegladarka(btn).get("target_mac", btn["target"]) if MAC else btn["target"]
+        targets = target if isinstance(target, list) else [target]
+        for t in targets:
+            if WIN:
+                os.startfile(t)
+            elif MAC:
+                mac.open_target(t)
+            else:
+                print("  [test] otwieram:", t)
+    elif action == "cmd":
+        if WIN:
+            subprocess.Popen(btn["command"], shell=True, creationflags=NO_WINDOW)
+        elif MAC:
+            subprocess.Popen(btn.get("command_mac", btn["command"]), shell=True)
+        else:
+            print("  [test] komenda:", btn["command"])
+    else:
+        raise ValueError(f"Nieznana akcja: {action}")
+
+
+def audio(level=None):
+    """Glosnosc i wyciszenie glosnikow Windowsa (Core Audio: IAudioEndpointVolume).
+    Bez argumentu: zwraca {"level": 0-100, "muted": bool}. Z level (0-100): ustawia glosnosc i zwraca nowy stan."""
+    if MAC:
+        return mac.audio(level)
+    if not WIN:
+        return {"level": 0, "muted": False}
+    import ctypes
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_ulong), ("b", ctypes.c_ushort), ("c", ctypes.c_ushort), ("d", ctypes.c_ubyte * 8)]
+
+    def guid(s):
+        g = GUID()
+        ctypes.windll.ole32.CLSIDFromString(ctypes.c_wchar_p(s), ctypes.byref(g))
+        return g
+
+    def call(obj, index, *args, argtypes=()):
+        vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+        fn = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, *argtypes)(vtbl[index])
+        return fn(obj, *args)
+
+    ole32 = ctypes.windll.ole32
+    ole32.CoInitialize(None)
+    enum = ctypes.c_void_p(); dev = ctypes.c_void_p(); vol = ctypes.c_void_p()
+    try:
+        clsid = guid("{BCDE0395-E52F-467C-8E3D-C4579291692E}")       # MMDeviceEnumerator
+        iid_enum = guid("{A95664D2-9614-4F35-A746-DE8DB63617E6}")    # IMMDeviceEnumerator
+        iid_vol = guid("{5CDF2C82-841E-4546-9722-0CF74078229A}")     # IAudioEndpointVolume
+        ole32.CoCreateInstance(ctypes.byref(clsid), None, 23, ctypes.byref(iid_enum), ctypes.byref(enum))
+        # GetDefaultAudioEndpoint(eRender=0, eMultimedia=1)
+        call(enum, 4, 0, 1, ctypes.byref(dev), argtypes=(ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)))
+        # IMMDevice::Activate(iid, CLSCTX_ALL, NULL, &vol)
+        call(dev, 3, ctypes.byref(iid_vol), 23, None, ctypes.byref(vol),
+             argtypes=(ctypes.POINTER(GUID), wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)))
+        if level is not None:
+            # SetMasterVolumeLevelScalar(float, eventContext)
+            call(vol, 7, ctypes.c_float(max(0.0, min(100.0, float(level))) / 100), None, argtypes=(ctypes.c_float, ctypes.c_void_p))
+        muted = wintypes.BOOL(); scalar = ctypes.c_float()
+        call(vol, 15, ctypes.byref(muted), argtypes=(ctypes.POINTER(wintypes.BOOL),))        # GetMute
+        call(vol, 9, ctypes.byref(scalar), argtypes=(ctypes.POINTER(ctypes.c_float),))       # GetMasterVolumeLevelScalar
+        return {"level": round(scalar.value * 100), "muted": bool(muted.value)}
+    except OSError:
+        return {"level": 0, "muted": False}
+    finally:
+        for o in (vol, dev, enum):
+            if o.value:
+                call(o, 2)   # Release
+        ole32.CoUninitialize()
+
+
+def spotify_mac(level=None, step=None):
+    """Glosnosc samego Spotify na Macu (AppleScript); None, gdy Spotify nie jest wlaczony."""
+    import muzyka
+    if not muzyka.TerazGraMac.dziala():
+        return None          # Spotify wylaczony (bez pytania "Gdzie jest Spotify?")
+    skrypt = 'if application "Spotify" is running then tell application "Spotify" to get sound volume'
+    if level is not None or step is not None:
+        cel = "(sound volume + (%d))" % int(step) if step is not None else str(int(max(0, min(100, float(level)))))
+        skrypt = ('if application "Spotify" is running then tell application "Spotify"\n'
+                  'set sound volume to %s\nget sound volume\nend tell' % cel)
+    try:
+        r = subprocess.run(["osascript", "-e", skrypt], capture_output=True, text=True, timeout=3)
+        return int(r.stdout.strip()) if r.stdout.strip() else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def suwak_glosnosci(level=None, step=None):
+    """Glosnosc pod suwakiem na decku: calego komputera albo tylko Spotify (ustawienie "volume_target").
+    Zwraca {"level": 0-100 albo None (Spotify nie gra), "target": "system"|"spotify"}."""
+    target = load_config().get("volume_target", "system")
+    if target == "spotify" and MAC:
+        return {"level": spotify_mac(level, step), "target": target}
+    if target == "spotify":
+        import glosnosc_apki
+        r = glosnosc_apki.glosnosc("spotify.exe", level=level, step=step)
+        return {"level": r["level"] if r else None, "target": target}
+    if step is not None:
+        level = audio()["level"] + step
+    return {"level": audio(level)["level"], "target": "system"}
+
+
+def system_muted():
+    """Prawdziwy stan wyciszenia glosnikow (Windows / macOS)."""
+    return audio()["muted"]
+
+
+# Stan Discorda nie da sie odczytac z zewnatrz, wiec serwer pamieta go po kliknieciach z decka.
+# Jak w Discordzie: deafen wycisza tez mikrofon; klikniecie mikrofonu w czasie deafenu zdejmuje oba.
+STATE = {"mic": False, "deaf": False}
+STATE_LOCK = threading.Lock()
+
+
+def toggle_state(name):
+    with STATE_LOCK:
+        if name == "mic":
+            if STATE["deaf"]:
+                STATE["deaf"] = False
+                STATE["mic"] = False
+            else:
+                STATE["mic"] = not STATE["mic"]
+        elif name == "deaf":
+            STATE["deaf"] = not STATE["deaf"]
+            if not STATE["deaf"]:
+                STATE["mic"] = False      # wylaczenie deafenu odcisza tez mikrofon (nawet jesli byl wyciszony wczesniej)
+
+
+# ---------------- Stan Claude Code (hooki w ~/.claude/settings.json wysylaja POST /claude?e=...) ----------------
+# Kazda sesja osobno: {"state", "since", "msg", "proj", "t"}; na telefon idzie najwazniejszy stan.
+CLAUDE = {}
+CLAUDE_LOCK = threading.Lock()
+CLAUDE_TTL = {"working": 20 * 60, "permission": 60 * 60, "stop": 30 * 60, "idle": 30 * 60}
+CLAUDE_RANK = {"permission": 3, "working": 2, "stop": 1, "idle": 1}
+
+
+def _z_hooka(raw, key):
+    """Pole tekstowe z JSON-a hooka. Duze wyniki narzedzi bywaja ucinane, wiec gdy JSON sie nie da, szukamy po tekscie."""
+    m = re.search(r'"%s"\s*:\s*"((?:[^"\\]|\\.)*)"' % key, raw)
+    if not m:
+        return ""
+    try:
+        return json.loads(f'"{m.group(1)}"')
+    except ValueError:
+        return m.group(1)
+
+
+def claude_zdarzenie(e, raw, t=None):
+    if e == "seen":
+        claude_przeczytane()
+        return
+    if e not in ("working", "permission", "ask", "stop", "idle", "end"):
+        return
+    sid = _z_hooka(raw, "session_id")[:80] or "?"
+    teraz = time.time()
+    with CLAUDE_LOCK:
+        s = CLAUDE.get(sid)
+        if t and s and t < s.get("t", 0):
+            return   # hooki leca w tle, wiec stare zdarzenie moze dojsc po nowszym
+        if e == "end":
+            CLAUDE.pop(sid, None)
+            return
+        msg = ""
+        if e in ("permission", "ask"):
+            msg = _z_hooka(raw, "message") or {"AskUserQuestion": "Claude zadaje pytanie",
+                                                "ExitPlanMode": "Claude pokazuje plan"}.get(_z_hooka(raw, "tool_name"), "")
+            e = "permission"
+        if e == "idle" and s and s["state"] == "permission":
+            return   # przypomnienie o bezczynnosci nie zaslania czekania na zatwierdzenie
+        cwd = _z_hooka(raw, "cwd")
+        since = s["since"] if s and (s["state"] == e or (s["state"] == "permission" and e == "working")) else teraz
+        CLAUDE[sid] = {"state": e, "since": since, "msg": msg[:160],
+                       "proj": os.path.basename(cwd.rstrip("\\/")) if cwd else (s or {}).get("proj", ""),
+                       "t": t or teraz, "seen": teraz}
+
+
+def claude_przeczytane():
+    """"Claude skonczyl" przeczytane (stukniecie na telefonie albo okno Claude na wierzchu): znika z decka."""
+    with CLAUDE_LOCK:
+        for sid in [k for k, s in CLAUDE.items() if s["state"] in ("stop", "idle")]:
+            del CLAUDE[sid]
+
+
+def okno_claude_na_wierzchu():
+    """Czy na komputerze aktywne jest okno Claude (aplikacja Claude albo terminal z Claude Code w tytule)."""
+    if MAC:
+        try:
+            r = subprocess.run(["osascript", "-e", 'tell application "System Events" to get name of first process whose frontmost is true'],
+                               capture_output=True, text=True, timeout=2)
+            return r.stdout.strip().lower() == "claude"
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+    u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+    hwnd = u32.GetForegroundWindow()
+    if not hwnd:
+        return False
+    tytul = ctypes.create_unicode_buffer(256)
+    u32.GetWindowTextW(hwnd, tytul, 256)
+    pid = wintypes.DWORD()
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    exe = ""
+    h = k32.OpenProcess(0x1000, False, pid.value)   # PROCESS_QUERY_LIMITED_INFORMATION
+    if h:
+        buf, n = ctypes.create_unicode_buffer(520), wintypes.DWORD(520)
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+            exe = os.path.basename(buf.value).lower()
+        k32.CloseHandle(h)
+    return exe == "claude.exe" or "claude code" in tytul.value.lower()
+
+
+def claude_stan():
+    """Najwazniejszy stan ze wszystkich sesji: zatwierdzenie > praca > czekanie."""
+    teraz = time.time()
+    if any(s["state"] in ("stop", "idle") for s in list(CLAUDE.values())):
+        try:
+            if okno_claude_na_wierzchu():
+                claude_przeczytane()
+        except Exception:
+            pass
+    with CLAUDE_LOCK:
+        for sid in [k for k, s in CLAUDE.items() if teraz - s["seen"] > CLAUDE_TTL.get(s["state"], 1800)]:
+            del CLAUDE[sid]
+        if not CLAUDE:
+            return None
+        top = max(CLAUDE.values(), key=lambda s: (CLAUDE_RANK.get(s["state"], 0), s["since"]))
+        return {"state": top["state"], "for": int(teraz - top["since"]), "msg": top["msg"], "proj": top["proj"],
+                "n": sum(1 for s in CLAUDE.values() if s["state"] == top["state"])}
+
+
+_MUTE_CACHE = [0.0, False]
+
+
+def muted_cached(max_age=0.8):
+    """Stan wyciszenia z Windows, ale nie czesciej niz co ~0.8 s (zapytanie COM nie jest darmowe)."""
+    now = time.time()
+    if now - _MUTE_CACHE[0] > max_age:
+        _MUTE_CACHE[:] = [now, system_muted()]
+    return _MUTE_CACHE[1]
+
+
+def current_state(fresh=False):
+    with STATE_LOCK:
+        s = {"mic": STATE["mic"] or STATE["deaf"], "deaf": STATE["deaf"]}
+    s["pcmute"] = system_muted() if fresh else muted_cached()
+    return s
+
+
+_VER_CACHE = [0.0, 0.0]
+
+
+def web_version(max_age=1.5):
+    """Najnowszy czas zmiany plikow strony (telefon po tym poznaje aktualizacje); liczone najwyzej co 1.5 s."""
+    now = time.time()
+    if now - _VER_CACHE[0] > max_age:
+        _VER_CACHE[:] = [now, max(p.stat().st_mtime for p in WEB.rglob("*") if p.is_file())]
+    return _VER_CACHE[1]
+
+
+_FILE_CACHE = {}
+
+
+def read_cached(path):
+    """Plik z pamieci; czytany z dysku ponownie tylko gdy sie zmienil (czas/rozmiar)."""
+    st = path.stat()
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _FILE_CACHE.get(path)
+    if hit and hit[0] == key:
+        return hit[1]
+    data = path.read_bytes()
+    _FILE_CACHE[path] = (key, data)
+    return data
+
+
+LAST_SEEN = [0.0]   # kiedy telefon ostatnio sie odezwal
+
+
+def adb_path():
+    """adb z PATH, a jak go tam nie ma (np. start z Findera na Macu) - z typowych miejsc."""
+    found = shutil.which("adb")
+    if found:
+        return found
+    home = Path.home()
+    for p in (Path("/opt/homebrew/bin/adb"), Path("/usr/local/bin/adb"),
+              home / "Library/Android/sdk/platform-tools/adb",
+              Path(os.environ.get("LOCALAPPDATA", home)) / "Android/Sdk/platform-tools/adb.exe"):
+        if p.is_file():
+            return str(p)
+    return "adb"
+
+
+def keep_adb_reverse(port):
+    """Przekierowanie portu po kablu. adb uruchamiamy tylko gdy telefon sie nie odzywa
+    (np. po przepieciu kabla) - gdy deck dziala, nie odpalamy co chwile adb.exe."""
+    adb = adb_path()
+    while True:
+        if time.time() - LAST_SEEN[0] > 6:
+            try:
+                subprocess.run([adb, "reverse", f"tcp:{port}", f"tcp:{port}"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                               creationflags=NO_WINDOW)
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                pass
+        time.sleep(3)
+
+
+# ---------------- Wi-Fi i kod QR ----------------
+# Telefon laczy sie przez Wi-Fi: kod QR na komputerze (strona /qr) ma adres i tajny klucz.
+# Bez klucza nikt z sieci nie uzyje decka (deck otwiera aplikacje i wciska klawisze!).
+# Przez kabel (adb reverse) i z tego komputera klucz nie jest potrzebny.
+KLUCZ = [None]
+CIASTKO = "deck_k"
+
+
+KLUCZ_PLIK = ROOT / "klucz.txt"     # poza gitem (.gitignore): nikt nie wypchnie klucza na GitHuba
+KLUCZ_LOCK = threading.Lock()
+
+
+def klucz(nowy=False):
+    """Tajny klucz z klucz.txt; tworzony przy pierwszym starcie albo na zadanie (stare telefony traca dostep)."""
+    with KLUCZ_LOCK:
+        k = "" if nowy else (KLUCZ_PLIK.read_text(encoding="utf-8").strip() if KLUCZ_PLIK.is_file() else "")
+        if len(k) < 16:
+            k = secrets.token_urlsafe(18)
+            KLUCZ_PLIK.write_text(k, encoding="utf-8")
+        KLUCZ[0] = k
+    return k
+
+
+def ip_lan():
+    """Adres tego komputera w sieci Wi-Fi/LAN (connect UDP niczego nie wysyla, tylko wybiera trase)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as so:
+            so.connect(("10.255.255.255", 1))
+            return so.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+def wifi_wlaczone():
+    return bool(load_config().get("wifi", True))
+
+
+def adres_qr():
+    return f"http://{ip_lan()}:{PORT[0]}/polacz?k={KLUCZ[0] or klucz()}"
+
+
+STRONA = """<!DOCTYPE html><html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{tytul}</title><style>
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0d12;color:#f5f5f7;
+font:16px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;text-align:center}}
+main{{max-width:520px;padding:28px}} h1{{font-size:24px;margin:0 0 8px}} p{{color:rgba(235,235,245,.7);margin:6px 0}}
+.qr{{background:#fff;border-radius:22px;padding:14px;display:inline-block;margin:18px 0}} .qr svg{{width:300px;height:300px;display:block}}
+code{{background:#1b1c20;border-radius:8px;padding:2px 8px;font-size:14px;word-break:break-all}}
+a.b,button{{display:inline-block;margin:8px 4px;padding:12px 20px;border-radius:999px;border:0;background:#f5f5f7;color:#0b0d12;
+font:600 16px/1.2 inherit;text-decoration:none;cursor:pointer}} a.b.s,button.s{{background:#26272c;color:#f5f5f7}}
+</style></head><body><main>{tresc}</main></body></html>"""
+
+
+def strona(tytul, tresc):
+    return STRONA.format(tytul=tytul, tresc=tresc)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"   # keep-alive: telefon nie otwiera nowego polaczenia przy kazdym zapytaniu
+
+    def log_message(self, *args):
+        pass  # bez spamu w konsoli
+
+    def send(self, code, body, ctype="application/json; charset=utf-8", cache="no-store"):
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def host_ok(self):
+        # Ochrona przed "DNS rebinding": z tego komputera tylko wlasny adres.
+        # Telefon przez Wi-Fi ma juz sprawdzony klucz (strona z innej domeny go nie zna).
+        if not self.lokalny():
+            return self.ma_klucz()
+        return self.headers.get("Host") in (f"localhost:{PORT[0]}", f"127.0.0.1:{PORT[0]}")
+
+    def lokalny(self):
+        """Ten komputer albo telefon przez kabel (adb reverse wchodzi jako 127.0.0.1)."""
+        return self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+    def ma_klucz(self):
+        k = KLUCZ[0] or klucz()
+        for c in (self.headers.get("Cookie") or "").split(";"):
+            nazwa, _, wartosc = c.strip().partition("=")
+            if nazwa == CIASTKO and hmac.compare_digest(wartosc.encode(), k.encode()):
+                return True
+        return False
+
+    def wyslij_html(self, code, html, ciastko=None):
+        data = html.encode("utf-8")
+        self.send_response(code)
+        if ciastko:
+            self.send_header("Set-Cookie", ciastko)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def wpusc(self):
+        """True = zapytanie GET moze isc dalej. Inaczej odpowiedz juz wyslana (strona laczenia, 401 albo 403)."""
+        path = self.path.split("?")[0]
+        if path == "/polacz":
+            from html import escape
+            from urllib.parse import parse_qs, quote
+            q = parse_qs(self.path.partition("?")[2])
+            k = (q.get("k") or [""])[0]
+            if not k or not hmac.compare_digest(k.encode(), (KLUCZ[0] or klucz()).encode()):
+                self.wyslij_html(403, strona("Zly kod", "<h1>Ten kod QR jest nieaktualny</h1><p>Zeskanuj nowy kod "
+                                             "ze strony <code>polacz</code> na komputerze.</p>"))
+                return False
+            ciastko = f"{CIASTKO}={k}; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict"
+            if (q.get("app") or [""])[0] == "1":            # z aplikacji Deck QR: od razu deck
+                self.send_response(302)
+                self.send_header("Set-Cookie", ciastko)
+                self.send_header("Location", "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return False
+            baza = f"http://{ip_lan()}:{PORT[0]}"
+            apka = escape(f"deckqr://polacz?u={quote(baza, safe='')}&k={quote(k, safe='')}")
+            self.wyslij_html(200, strona("Polaczono", "<h1>Po&#322;&#261;czono z komputerem</h1>"
+                                         "<p>Telefon zapami&#281;ta to po&#322;&#261;czenie.</p>"
+                                         f'<p><a class="b" href="{apka}">Otw&oacute;rz w aplikacji Deck QR</a></p>'
+                                         '<p><a class="b s" href="/">Zosta&#324; w przegl&#261;darce</a></p>'), ciastko)
+            return False
+        if self.lokalny():
+            return True
+        if path in ("/qr", "/qr/nowy") or path.startswith("/claude"):
+            self.send(403, "{}")                             # tylko z tego komputera
+            return False
+        if not self.ma_klucz():
+            self.wyslij_html(401, strona("Deck", "<h1>Po&#322;&#261;cz telefon kodem QR</h1><p>Na komputerze otw&oacute;rz "
+                                         "<code>polacz</code> (polacz.bat / polacz.command) i zeskanuj kod aparatem telefonu.</p>"))
+            return False
+        return True
+
+    def do_GET(self):
+        if not self.wpusc():
+            return
+        LAST_SEEN[0] = time.time()
+        path = self.path.split("?")[0]
+        if path == "/qr":
+            import qr
+            uwaga = "" if wifi_wlaczone() else ('<p><b>Wi-Fi jest wy&#322;&#261;czone</b> ("wifi": false w config.json): '
+                                                'dzia&#322;a tylko kabel.</p>')
+            nowy = ("if(confirm('Nowy kod? Po\u0142\u0105czone telefony trzeba b\u0119dzie zeskanowa\u0107 jeszcze raz.'))"
+                    "fetch('/qr/nowy',{method:'POST',headers:{'X-Deck':'1'}}).then(()=>location.reload())")
+            html = strona("Po&#322;&#261;cz telefon", "<h1>Po&#322;&#261;cz telefon</h1><p>Zeskanuj kod aparatem telefonu "
+                          f"(telefon w tej samej sieci Wi-Fi).</p>{uwaga}<div class=\"qr\">{qr.svg(adres_qr())}</div>"
+                          f"<p>Adres komputera: <code>http://{ip_lan()}:{PORT[0]}</code></p>"
+                          f'<p><button class="s" onclick="{nowy}">Nowy kod</button></p>')
+            return self.wyslij_html(200, html)
+        # Ustawienia na telefonie: to samo okno co na komputerze (ustawienia.html + panel.py)
+        if path == "/ustawienia" or path.startswith("/api/"):
+            if not self.host_ok():
+                return self.send(403, "{}")
+            if path == "/ustawienia":
+                self.send_response(200)
+                data = read_cached(ROOT / "ustawienia.html")
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; "
+                                 "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; font-src 'self'")
+                self.end_headers()
+                return self.wfile.write(data)
+            if path == "/api/ping":
+                return self.send(200, json.dumps({"config": panel.mtime()}))
+            r = panel.get(path)
+            if r:
+                return self.send(r[0], json.dumps(r[1], ensure_ascii=False))
+            return self.send(404, '{"error":"nie ma"}')
+        if path == "/poll":
+            # Jedno zapytanie co 2 s: stany + wersje plikow (zamiast /state i /version osobno)
+            return self.send(200, json.dumps({"state": current_state(), "web": web_version(),
+                                              "config": CONFIG_PATH.stat().st_mtime, "battery": baterie_z_nazwami(),
+                                              "now": teraz_gra(), "claude": claude_stan(),
+                                              "volume": suwak_glosnosci()}, ensure_ascii=False))
+        if path == "/cover":
+            # Okladka tego, co teraz gra (z sesji multimediow Windowsa)
+            data = TERAZ.okladka if TERAZ else b""
+            if not data:
+                return self.send(404, '{"error":"brak okladki"}')
+            ctype = "image/png" if data[:4] == bytes([0x89, 0x50, 0x4E, 0x47]) else "image/jpeg"
+            return self.send(200, data, ctype, cache="max-age=3600")
+        if path == "/version":
+            return self.send(200, json.dumps({"web": web_version(), "config": CONFIG_PATH.stat().st_mtime}))
+        if path == "/state":
+            return self.send(200, json.dumps(current_state()))
+        if path == "/apps":
+            # Lista aplikacji do wyboru na telefonie (tylko nazwa i id z menu Start)
+            try:
+                return self.send(200, json.dumps({"apps": lista_apek("fresh" in self.path)}, ensure_ascii=False))
+            except Exception as e:
+                return self.send(500, json.dumps({"error": f"Nie udalo sie wczytac aplikacji: {e}"}, ensure_ascii=False))
+        if path == "/config":
+            cfg = load_config()  # czytane za kazdym razem: zmiany w config.json bez restartu
+            public = {
+                "columns_landscape": cfg.get("columns_landscape", 5),
+                "columns_portrait": cfg.get("columns_portrait", 3),
+                "app_rows": cfg.get("app_rows", 1),     # ile rzedow aplikacji widac od razu (0 = wszystkie)
+                # Bialy blysk po kliknieciu / przy odciszaniu (ustawiane w oknie "Deck - ustawienia")
+                "flash": cfg.get("flash", True), "flash_unmute": cfg.get("flash_unmute", True),
+                "buttons": [{"label": b.get("label", ""), "icon": b.get("icon", ""),
+                             "color": b.get("color", "#334155"), "group": b.get("group", ""),
+                             "state": b.get("state", ""), "action": b.get("action", ""),
+                             "double": bool(b.get("double", False)),
+                             "repeat": bool(b.get("repeat", False)),   # przytrzymanie powtarza (np. glosnosc)
+                             "mine": bool(b.get("mine")) and b.get("action") == "open",   # apka dodana z listy: edycja z telefonu
+                             "keys": b.get("keys", []) if b.get("action") in ("key", "discord") else [],   # podpis pod przyciskiem (np. Win + D)
+                             # adres tylko dla przyciskow "url" (do edycji na telefonie)
+                             **({"url": b.get("url", ""), "private": b.get("private", True)}
+                                if b.get("action") in ("url", "empty") else {})}
+                            for b in map(mac_przegladarka, cfg["buttons"])],
+            }
+            return self.send(200, json.dumps(public, ensure_ascii=False))
+
+        files = {
+            "/": ("index.html", "text/html; charset=utf-8"),
+            "/manifest.json": ("manifest.json", "application/manifest+json"),
+            "/sw.js": ("sw.js", "text/javascript"),
+            "/icon.svg": ("icon.svg", "image/svg+xml"),
+        }
+        if path in files:
+            name, ctype = files[path]
+            return self.send(200, read_cached(WEB / name), ctype)
+        # Ikony aplikacji: /icons/<nazwa>.png (tylko litery/cyfry/-/_, bez wychodzenia z folderu)
+        if path.startswith("/icons/") and path.endswith(".png"):
+            name = path[len("/icons/"):-len(".png")]
+            icon = WEB / "icons" / f"{name}.png"
+            if name.replace("-", "").replace("_", "").isalnum() and icon.is_file():
+                return self.send(200, read_cached(icon), "image/png", cache="max-age=86400")
+        # Ikony stron: /favicons/<nazwa>.<png|ico|svg|jpg|webp|gif>
+        if path.startswith("/favicons/") and "." in path:
+            name, ext = path[len("/favicons/"):].rsplit(".", 1)
+            fav = FAV_DIR / f"{name}.{ext}"
+            if name.isalnum() and ext in FAV_CTYPE and fav.is_file():
+                # SVG ze strony: blokada skryptow (i tak uzywamy go tylko w <img>)
+                self.send_response(200)
+                data = read_cached(fav)
+                self.send_header("Content-Type", FAV_CTYPE[ext])
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+                self.send_header("Cache-Control", "max-age=86400")
+                self.end_headers()
+                return self.wfile.write(data)
+        # Czcionki: /fonts/<nazwa>.woff2
+        if path.startswith("/fonts/") and path.endswith(".woff2"):
+            name = path[len("/fonts/"):-len(".woff2")]
+            font = WEB / "fonts" / f"{name}.woff2"
+            if name.replace("-", "").replace("_", "").isalnum() and font.is_file():
+                return self.send(200, read_cached(font), "font/woff2", cache="max-age=604800")
+        self.send(404, '{"error":"not found"}')
+
+    def do_POST(self):
+        # Tresc zapytania czytamy zawsze do konca (przy keep-alive inaczej rozjechalyby sie kolejne zapytania)
+        n = int(self.headers.get("Content-Length") or 0)
+        if not self.lokalny() and (not self.ma_klucz() or self.path.startswith("/claude") or self.path.startswith("/qr")):
+            self.close_connection = True                   # obcy z sieci (albo strony tylko dla komputera): bez akcji
+            return self.send(401, '{"error":"polacz telefon kodem QR"}')
+        if self.path.split("?")[0] == "/qr/nowy":
+            if n:
+                self.rfile.read(min(n, 4096))
+            if not self.host_ok() or self.headers.get("X-Deck") != "1":
+                return self.send(403, "{}")
+            klucz(nowy=True)
+            return self.send(200, '{"ok":true}')
+        if self.path.startswith("/claude?"):
+            # Hook Claude Code z tego komputera. Wynik narzedzia bywa duzy: czytamy wszystko, trzymamy poczatek.
+            # Naglowek X-Deck-Claude: strona z internetu nie wysle go bez zgody CORS.
+            raw, zostalo = b"", n
+            while zostalo > 0:
+                kawalek = self.rfile.read(min(zostalo, 65536))
+                if not kawalek:
+                    break
+                if len(raw) < 65536:
+                    raw += kawalek
+                zostalo -= len(kawalek)
+            if self.headers.get("X-Deck-Claude") != "1":
+                return self.send(403, "{}")
+            from urllib.parse import parse_qs
+            q = parse_qs(self.path.split("?", 1)[1])
+            try:
+                t = float(q.get("t", ["0"])[0]) / 1000 or None
+            except ValueError:
+                t = None
+            claude_zdarzenie(q.get("e", [""])[0], raw[:65536].decode("utf-8", "replace"), t)
+            return self.send(200, "{}")
+        LAST_SEEN[0] = time.time()
+        ustawienia = self.path.startswith("/api/")
+        if n > (700_000 if ustawienia else 4096):          # ustawienia: obrazek ikony do ok. 500 KB
+            self.close_connection = True
+            return self.send(413, '{"error":"za duzo danych"}')
+        raw = self.rfile.read(n) if n else b""
+        if ustawienia:
+            # Tylko strona ustawien decka: wlasny Host + naglowek X-Deck (inna strona nie wysle go bez zgody CORS)
+            if not self.host_ok() or self.headers.get("X-Deck") != "1":
+                return self.send(403, '{"error":"brak dostepu"}')
+            path = self.path.split("?")[0]
+            if path == "/api/bye":
+                return self.send(200, '{"ok":true}')
+            try:
+                body = json.loads(raw or b"{}")
+            except ValueError:
+                return self.send(400, '{"error":"Zle dane"}')
+            r = panel.post(path, body)
+            if r:
+                return self.send(r[0], json.dumps(r[1], ensure_ascii=False))
+            return self.send(404, '{"error":"nie ma"}')
+        parts = self.path.strip("/").split("/")
+        if len(parts) == 2 and parts[0] == "press" and parts[1].isdigit():
+            buttons = load_config()["buttons"]
+            i = int(parts[1])
+            if i >= len(buttons):
+                return self.send(404, '{"error":"no button"}')
+            try:
+                print(f"> {buttons[i].get('label', i)}")
+                with STATE_LOCK:
+                    przed = dict(STATE)
+                # Poprzedni / Play / Nastepny przy widzecie "tylko Spotify": sterujemy sesja Spotify (nie tym, co gra w przegladarce)
+                b0 = buttons[i]
+                if TERAZ and b0.get("action") == "key" and b0.get("keys") in (["play_pause"], ["next"], ["prev"])                         and (MAC or load_config().get("now_source", "spotify") == "spotify") and hasattr(TERAZ, "steruj"):
+                    TERAZ.zrodlo = "spotify"
+                    if TERAZ.steruj(b0["keys"][0]):
+                        return self.send(200, json.dumps({"ok": True, "state": current_state(fresh=True)}))
+                # Ciszej / Glosniej przy suwaku ustawionym na Spotify: zmieniaja glosnosc Spotify, nie calego komputera
+                if buttons[i].get("action") == "key" and buttons[i].get("keys") in (["vol_up"], ["vol_down"])                         and load_config().get("volume_target") == "spotify":
+                    suwak_glosnosci(step=5 if buttons[i]["keys"] == ["vol_up"] else -5)
+                    return self.send(200, json.dumps({"ok": True, "state": current_state(fresh=True)}))
+                run_button(buttons[i])
+                if buttons[i].get("state") in STATE:
+                    toggle_state(buttons[i]["state"])
+                # Wylaczenie deafenu przy osobno wyciszonym mikrofonie: Discord zostawilby mikrofon wyciszony,
+                # wiec wciskamy tez skrot mikrofonu - odciszone jest i na decku, i w Discordzie
+                if buttons[i].get("state") == "deaf" and przed["deaf"] and przed["mic"]:
+                    mic = next((x for x in buttons if x.get("state") == "mic"), None)
+                    if mic:
+                        time.sleep(0.15)
+                        run_button(mic)
+                elif buttons[i].get("state") == "pcmute":
+                    time.sleep(0.12)  # Windows potrzebuje chwili na przelaczenie wyciszenia
+                return self.send(200, json.dumps({"ok": True, "state": current_state(fresh=True)}))
+            except Exception as e:
+                print("  BLAD:", e)
+                return self.send(500, json.dumps({"error": str(e)}, ensure_ascii=False))
+        # Przytrzymanie "Zakoncz" przez 5 s: zamknij wszystkie aplikacje (bez systemowych)
+        if len(parts) == 2 and parts[0] == "hold" and parts[1].isdigit():
+            cfg = load_config()
+            i = int(parts[1])
+            if i >= len(cfg["buttons"]) or cfg["buttons"][i].get("action") != "endtask":
+                return self.send(404, '{"error":"no button"}')
+            cel = zakoncz_wszystkie(cfg.get("zostaw", []))
+            nazwy = sorted({os.path.basename(w["exe"]) for w in cel})
+            print(f"> Zakoncz wszystkie: {', '.join(nazwy) or '(nic)'}")
+            return self.send(200, json.dumps({"ok": True, "closed": nazwy}, ensure_ascii=False))
+        # Edycja wlasnego przycisku z telefonu: POST /button/<i>  {"url","label","private"} albo {"clear": true}
+        if len(parts) == 2 and parts[0] == "button" and parts[1].isdigit():
+            try:
+                body = json.loads(raw or b"{}")
+                with CONFIG_LOCK:
+                    cfg = load_config()
+                    i = int(parts[1])
+                    if i >= len(cfg["buttons"]) or not edytowalny(cfg["buttons"][i]):
+                        return self.send(403, '{"error":"tego przycisku nie mozna edytowac"}')
+                    old = cfg["buttons"][i]
+                    if body.get("clear"):
+                        new = {"group": old.get("group", ""), "label": "Pusty", "icon": "plus", "color": "#64748b", "action": "empty"}
+                    elif body.get("app"):
+                        # Tylko apka z listy komputera - telefon nie moze wpisac wlasnej komendy ani sciezki
+                        import apki
+                        app = next((a for a in lista_apek() if a["id"] == body["app"]), None)
+                        if not app:
+                            raise ValueError("Nie ma takiej aplikacji na komputerze")
+                        label = (str(body.get("label") or "").strip() or app["name"])[:24]
+                        new = {"group": old.get("group", ""), "label": label, "icon": app["name"].strip()[:1].upper() or "?",
+                               "color": "#64748b", "action": "open", **apki.cel(app["id"]), "mine": True}
+                    else:
+                        url = normalize_url(body.get("url"))
+                        from urllib.parse import urlparse
+                        label = (str(body.get("label") or "").strip() or urlparse(url).netloc.removeprefix("www."))[:24]
+                        new = {"group": old.get("group", ""), "label": label, "icon": "globe", "color": "#fb542b",
+                               "action": "url", "url": url, "private": bool(body.get("private", True))}
+                    cfg["buttons"][i] = new
+                    if old.get("action") == "empty" and new["action"] != "empty":
+                        dopilnuj_pustego(cfg, new["group"])
+                    save_config(cfg)
+                print(f"> edycja przycisku #{i}: {new.get('label')} {new.get('url', '')}{new.get('target', '')}")
+                if new.get("url"):
+                    ustaw_ikone_w_tle(i, new["url"])
+                if new.get("mine"):
+                    ustaw_ikone_apki_w_tle(body["app"], app["name"])
+                return self.send(200, json.dumps({"ok": True}))
+            except (ValueError, json.JSONDecodeError) as e:
+                return self.send(400, json.dumps({"error": str(e)}, ensure_ascii=False))
+        # Wlasna nazwa urzadzenia z bateria (przytrzymanie pierscienia na telefonie)
+        if self.path.split("?")[0] == "/battery-name":
+            try:
+                b = json.loads(raw or b"{}")
+                zmien_nazwe_baterii(b.get("orig"), b.get("name"))
+            except (ValueError, TypeError, AttributeError) as e:
+                return self.send(400, json.dumps({"error": str(e)}, ensure_ascii=False))
+            return self.send(200, json.dumps({"ok": True, "battery": baterie_z_nazwami()}, ensure_ascii=False))
+        # Suwak glosnosci: ustaw glosnosc glosnikow (0-100)
+        if self.path.split("?")[0] == "/volume":
+            try:
+                level = float(json.loads(raw or b"{}").get("level"))
+            except (ValueError, TypeError, AttributeError):
+                return self.send(400, '{"error":"zla glosnosc"}')
+            return self.send(200, json.dumps(suwak_glosnosci(level)))
+        # Suwak "teraz gra": przewin utwor do podanej sekundy
+        if self.path.split("?")[0] == "/seek":
+            try:
+                pos = float(json.loads(raw or b"{}").get("pos"))
+            except (ValueError, TypeError, AttributeError):
+                return self.send(400, '{"error":"zla pozycja"}')
+            ok = TERAZ.przewin(pos) if TERAZ else False
+            return self.send(200 if ok else 500, json.dumps({"ok": ok}))
+        # Przytrzymanie przycisku: popraw wskaznik (mic/deaf) bez wysylania klawisza
+        if len(parts) == 3 and parts[0] == "state" and parts[2] == "toggle" and parts[1] in STATE:
+            toggle_state(parts[1])
+            return self.send(200, json.dumps({"ok": True, "state": current_state()}))
+        self.send(404, '{"error":"not found"}')
+
+
+PORT = [8080]
+panel = None
+
+
+# ---------------- Teraz gra (tytul, okladka, przewijanie) ----------------
+TERAZ = None
+
+# ---------------- Baterie (sluchawki, myszka, klawiatura) ----------------
+BATTERY = [[]]
+
+
+def teraz_gra():
+    """Widzet muzyki: tylko Spotify (domyslnie) albo wszystko, co gra (ustawienie "now_source")."""
+    if not TERAZ:
+        return None
+    TERAZ.zrodlo = load_config().get("now_source", "spotify")
+    return TERAZ.teraz()
+
+
+def baterie_z_nazwami():
+    """Baterie z nazwami nadanymi przez uzytkownika (config.json: "battery_names": {nazwa z urzadzenia: wlasna})."""
+    nazwy = load_config().get("battery_names") or {}
+    return [dict(b, orig=b["name"], name=nazwy.get(b["name"]) or b["name"], custom=bool(nazwy.get(b["name"]))) for b in BATTERY[0]]
+
+
+def zmien_nazwe_baterii(orig, nazwa):
+    orig = str(orig or "").strip()[:60]
+    nazwa = str(nazwa or "").strip()[:24]
+    if not orig:
+        raise ValueError("Brak urzadzenia")
+    with CONFIG_LOCK:
+        cfg = load_config()
+        nazwy = dict(cfg.get("battery_names") or {})
+        if nazwa and nazwa != orig:
+            nazwy[orig] = nazwa
+        else:
+            nazwy.pop(orig, None)          # pusta nazwa = wroc do nazwy z urzadzenia
+        cfg["battery_names"] = nazwy
+        save_config(cfg)
+
+
+def pilnuj_baterii():
+    """Raz na minute, i tylko gdy telefon korzystal z decka w ostatnich 2 minutach (bez telefonu nic nie czyta)."""
+    import baterie
+    ostatnio = 0.0
+    while True:
+        teraz = time.time()
+        if teraz - LAST_SEEN[0] < 120 and teraz - ostatnio >= 60:
+            ostatnio = teraz
+            try:
+                BATTERY[0] = baterie.odczytaj()
+            except Exception:
+                pass
+        time.sleep(5)
+
+
+def main():
+    global panel, TERAZ
+    port = load_config().get("port", 8080)
+    PORT[0] = port
+    import panel as _panel      # logika ustawien (ta sama co w oknie na komputerze)
+    panel = _panel
+    panel.deck = sys.modules[__name__]
+    panel.TELEFON[0] = True
+    # Na Windowsie domyslne SO_REUSEADDR pozwala odpalic dwa serwery na tym samym porcie.
+    # Wylaczone: drugi start (np. autostart + start.bat) po prostu sie zakonczy.
+    # (Na macOS SO_REUSEADDR nie pozwala na dwa serwery, a bez niego restart czekalby na port.)
+    ThreadingHTTPServer.allow_reuse_address = not WIN
+    ThreadingHTTPServer.daemon_threads = True   # polaczenia keep-alive nie blokuja zamkniecia serwera
+    threading.Thread(target=keep_adb_reverse, args=(port,), daemon=True).start()
+    threading.Thread(target=pilnuj_baterii, daemon=True).start()
+    if MAC:
+        threading.Thread(target=ikona_safari, daemon=True).start()
+    import muzyka
+    TERAZ = muzyka.nowa()   # PyWinRT (lekko), a bez niego PowerShell
+    pierwszy_raz = not KLUCZ_PLIK.is_file()
+    klucz()
+    # Wi-Fi: nasluch w calej sieci (wejscie tylko z kluczem z kodu QR). "wifi": false = tylko kabel / ten komputer.
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0" if wifi_wlaczone() else "127.0.0.1", port), Handler)
+    except OSError:
+        # Port zajety: deck juz dziala (np. drugi dwuklik w Deck.exe). Bez okna bledu, tylko komunikat.
+        msg = f"Stream deck juz dziala (port {port})."
+        if FROZEN and WIN:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, msg, "Stream deck", 0x40)
+        else:
+            print(msg)
+        return
+    print(f"Stream deck dziala. Kabel: http://localhost:{port}   Wi-Fi: kod QR na http://localhost:{port}/qr")
+    if pierwszy_raz and wifi_wlaczone():
+        import webbrowser             # pierwszy start: od razu strona z kodem QR do zeskanowania
+        threading.Timer(1.0, webbrowser.open, [f"http://localhost:{port}/qr"]).start()
+    print("Zamknij to okno, zeby wylaczyc.\n")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
