@@ -16,7 +16,12 @@ echo "=== Deck QR: instalacja / aktualizacja ==="
 # 1. adb (narzedzie Androida do instalowania przez kabel)
 if ! command -v brew >/dev/null 2>&1; then
   for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do
-    [ -x "$b" ] && eval "$("$b" shellenv)" && break
+    if [ -x "$b" ]; then
+      eval "$("$b" shellenv)"
+      # na stale, zeby adb dzialal tez w zwyklym Terminalu (standardowy krok po instalacji Homebrew)
+      grep -qs "brew shellenv" "$HOME/.zprofile" || echo "eval \"\$($b shellenv)\"" >> "$HOME/.zprofile"
+      break
+    fi
   done
 fi
 if ! command -v adb >/dev/null 2>&1; then
@@ -55,6 +60,7 @@ sleep 2
 PORT="$(python3 -c "import json;print(json.load(open('$DIR/config.json',encoding='utf-8')).get('port',8080))" 2>/dev/null || echo 8080)"
 if curl -fs -o /dev/null "http://localhost:$PORT/qr"; then
   ok "Deck dziala na komputerze (folder: $DIR)"
+  ok "Twoje ustawienia zostaly: config.json (przyciski i opcje), klucz.txt (polaczenie QR) i dodane ikony"
 else
   blad "Deck nie wystartowal. Ostatnie linie z deck.log:"
   tail -15 "$DIR/deck.log" 2>/dev/null

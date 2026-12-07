@@ -1,9 +1,15 @@
 # stream_machine_qr
 
-**Mac: wklej do Terminala (telefon na kablu). Instaluje i aktualizuje wszystko:**
+**Mac: wklej do Terminala (telefon na kablu). Instaluje i aktualizuje wszystko, Twoje ustawienia zostają:**
 
 ```
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/KubaCh7/stream_machine_qr/main/instaluj.sh)"
+```
+
+**Usuń apkę Deck QR z telefonu** (telefon na kablu):
+
+```
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/KubaCh7/stream_machine_qr/main/usun.sh)"
 ```
 
 Stream deck z telefonu z Androidem, **łączony kodem QR przez Wi‑Fi** (kabel nie jest potrzebny, ale dalej działa). Telefon pokazuje przyciski, a komputer wykonuje akcje: muzyka, głośność, mikrofon i deafen w Discordzie, pulpit, otwieranie aplikacji i stron, zamykanie aplikacji. Działa na **Windowsie i macOS**.
@@ -23,8 +29,10 @@ Telefon podłącz kablem i wklej do Terminala polecenie z samej góry tej strony
 Polecenie samo:
 - doinstaluje `adb` (przez [Homebrew](https://brew.sh)), jeśli go brakuje,
 - pobierze najnowszą wersję decka do `~/Downloads/stream_machine_qr` i go uruchomi (Twoje przyciski w `config.json` zostają; przy pierwszej instalacji bierze je ze zwykłego [stream_machine](https://github.com/KubaCh7/stream_machine), jeśli go masz, i go wyłącza),
-- zainstaluje apkę **Deck QR** na telefonie,
+- zainstaluje albo zaktualizuje apkę **Deck QR** na telefonie (aktualizacja zostawia zapamiętany komputer, nie trzeba znowu skanować),
 - na końcu napisze ✔ albo ✘ i co zrobić, jeśli coś nie wyszło.
+
+**Przy aktualizacji zostaje wszystko Twoje:** `config.json` (przyciski, opcje, nazwy baterii), `klucz.txt` (połączenie przez QR) i dodane ikony aplikacji i stron. Skrypt wgrywa tylko nowy kod. Na Macu dopisuje też raz do `~/.zprofile` ścieżkę Homebrew, żeby `adb` działało w każdym oknie Terminala.
 
 Potem zeskanuj kod QR aparatem telefonu (to samo Wi‑Fi) i stuknij **Otwórz w aplikacji Deck QR**. Na telefonie włączone musi być debugowanie USB.
 
@@ -144,6 +152,7 @@ Przyciski aplikacji w `config.json`: `target` to cel na Windowsie, `target_mac` 
 | --- | --- |
 | `server.py` | serwer decka (Windows i macOS), Wi‑Fi z kluczem i strona z kodem QR (`/qr`) |
 | `instaluj.sh` | instalacja i aktualizacja na Macu jednym poleceniem (adb, deck, apka na telefon) |
+| `usun.sh` | usuwa apkę Deck QR (i starą Deck) z telefonu jednym poleceniem |
 | `qr.py` | generator kodów QR (czysty Python, bez bibliotek) |
 | `polacz.bat`, `polacz.command` | otwierają stronę z kodem QR |
 | `mac.py` | akcje na macOS (osascript) |
